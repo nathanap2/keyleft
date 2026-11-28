@@ -84,8 +84,6 @@ encrypted_size = 1031207
 
 ## Caveats
 
-- The stub stores the remote by its rclone name (`gdrive:`): renaming the remote in your
-  rclone config breaks existing stubs.
 - Deleting a stub leaves its encrypted object orphaned on the remote.
 
 ## License
