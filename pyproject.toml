@@ -1,0 +1,18 @@
+[project]
+name = "keyleft"
+version = "0.1.0"
+description = "Replace files by small key stubs; their encrypted content goes to any rclone remote."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+keyleft = "keyleft.cli:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
