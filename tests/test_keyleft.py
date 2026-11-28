@@ -22,9 +22,9 @@ def env(tmp_path):
 
 @pytest.fixture
 def keyleft(env):
-    def run(*args, ok=True):
+    def run(*args, ok=True, extra_env=None):
         proc = subprocess.run([sys.executable, "-m", "keyleft", *map(str, args)],
-                              env=env, capture_output=True, text=True)
+                              env={**env, **(extra_env or {})}, capture_output=True, text=True)
         assert (proc.returncode == 0) == ok, proc.stdout + proc.stderr
         # Whatever happened, no encrypted or plain copy is left behind in the staging area.
         staging = Path(env["XDG_CACHE_HOME"]) / "keyleft"
@@ -137,3 +137,26 @@ def test_fetch_fails_loudly_and_never_clobbers(tmp_path, env, keyleft):
     keyleft("fetch", tmp_path / "b.bin.keyleft", ok=False)
     assert sorted(p.name for p in tmp_path.iterdir() if p.is_file()) == [
         "a.bin", "a.bin.keyleft", "b.bin.keyleft"]
+
+
+def test_interrupted_upload_resumes_without_resending_or_orphans(tmp_path, env, keyleft):
+    lib = tmp_path / "library"
+    lib.mkdir()
+    originals = {f"book{i}.pdf": os.urandom(100_000) for i in range(3)}
+    for name, data in originals.items():
+        (lib / name).write_bytes(data)
+
+    # rclone gives up after ~2 of the 3 files: a connection lost in the middle of a batch.
+    cut = {"RCLONE_MAX_TRANSFER": "250k", "RCLONE_CUTOFF_MODE": "cautious", "RCLONE_TRANSFERS": "1"}
+    keyleft("stash", lib, extra_env=cut, ok=False)
+    sent = remote_objects(env)
+    assert len(sent) == 2
+    assert all((lib / name).read_bytes() == data for name, data in originals.items())
+
+    keyleft("stash", lib)
+    objects = remote_objects(env)
+    assert len(objects) == 3 and set(sent) <= set(objects)  # what was sent is kept, no orphan
+    assert sorted(tree(lib)) == sorted(name + ".keyleft" for name in originals)
+
+    keyleft("fetch", lib)
+    assert {k: v for k, v in tree(lib).items() if not k.endswith(".keyleft")} == originals

@@ -74,13 +74,13 @@ encrypted_size = 1031207
 
 ## Guarantees
 
-- A local file is deleted only after its encrypted copy is uploaded, its size checked
-  on the remote, and its stub written to disk.
+- A local file is deleted only after its stub is written to disk and its encrypted copy
+  is uploaded and its size checked on the remote.
 - `fetch` checks the SHA-256 of the decrypted content before putting the file in place,
   and never overwrites a local file that differs from the stashed version.
-- Commands stop at the first error; re-running them resumes where they stopped. An
-  interrupted batch may leave already-uploaded objects without stubs (orphans on the
-  remote), never a deleted file without its stub.
+- Commands stop at the first error; re-running them resumes where they stopped. Stubs
+  are written before uploading, so after an interrupted batch (lost connection, Ctrl-C)
+  the files that made it to the remote are not sent again and no orphan is left behind.
 
 ## Caveats
 

@@ -107,7 +107,13 @@ class _RemoteSizes:
     def get(self, remote: str, refresh: bool = False) -> int | None:
         d, name = _split_remote(remote)
         if refresh or d not in self._dirs:
-            entries = json.loads(_run(["rclone", "lsjson", "--files-only", d]).stdout)
+            proc = subprocess.run(["rclone", "lsjson", "--files-only", d], capture_output=True, text=True)
+            if proc.returncode == 3:  # directory not found: nothing uploaded there yet
+                entries = []
+            elif proc.returncode != 0:
+                raise KeyleftError(f"rclone lsjson failed ({proc.returncode}): {proc.stderr.strip()}")
+            else:
+                entries = json.loads(proc.stdout)
             self._dirs[d] = {e["Name"]: e["Size"] for e in entries}
         return self._dirs[d].get(name)
 
@@ -188,7 +194,12 @@ def _staging(staging_root: Path):
 
 def stash(files: list[Path], remote_base: str, staging_root: Path, batch_bytes: int,
           max_batches: int | None, report: Report) -> None:
-    """Upload files encrypted, write their stubs, delete them."""
+    """Upload files encrypted, write their stubs, delete them.
+
+    Stubs are written before uploading and originals deleted only once the upload is
+    verified, so an interrupted run leaves no orphan: on the next run, a file whose stub
+    points to an object already on the remote is just dropped, the others are re-sent.
+    """
     sizes = _RemoteSizes()
     todo: list[tuple[Path, str, int, Stub | None]] = []
     for path in files:
@@ -196,7 +207,11 @@ def stash(files: list[Path], remote_base: str, staging_root: Path, batch_bytes: 
         stub_path = _stub_path(path)
         old = read_stub(stub_path) if stub_path.exists() else None
         if old and (old.sha256, old.size) == (digest, size):
-            if sizes.get(old.remote) != old.encrypted_size:
+            remote_size = sizes.get(old.remote)
+            if remote_size is None:  # stub written, upload never completed
+                todo.append((path, digest, size, None))
+                continue
+            if remote_size != old.encrypted_size:
                 raise KeyleftError(f"{path}: remote copy {old.remote} does not match its stub")
             path.unlink()
             report(f"{path}: already stored, local copy removed")
@@ -220,6 +235,11 @@ def stash(files: list[Path], remote_base: str, staging_root: Path, batch_bytes: 
                             (staging / name).stat().st_size)
                 prepared.append((path, stub, old))
 
+            for path, stub, old in prepared:
+                write_stub(_stub_path(path), stub)
+                if old:  # the stub no longer points to the previous version: drop it
+                    _run(["rclone", "deletefile", old.remote])
+
             report(f"batch {n}/{len(batches)}: uploading")
             _rclone_transfer(str(staging), remote_base, [_split_remote(s.remote)[1] for _, s, _ in prepared],
                              staging)
@@ -228,10 +248,7 @@ def stash(files: list[Path], remote_base: str, staging_root: Path, batch_bytes: 
                     raise KeyleftError(f"{path}: upload of {stub.remote} could not be verified")
 
         for path, stub, old in prepared:
-            write_stub(_stub_path(path), stub)
             path.unlink()
-            if old:
-                _run(["rclone", "deletefile", old.remote])
             report(f"{path}: {'changed since last stash, re-uploaded' if old else 'stashed'}")
 
 
