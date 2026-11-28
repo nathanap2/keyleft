@@ -53,7 +53,8 @@ keyleft stash ~/books            # unchanged fetched files: local copy dropped, 
 
 Files are encrypted into a staging directory (`~/.cache/keyleft`, `--staging-dir`) and
 transferred in batches (`--batch-mb`, default 512) with a single rclone call each, because
-every rclone call costs seconds of connection setup on cloud remotes. Standard `RCLONE_*`
+every rclone call costs seconds of connection setup on cloud remotes. `--max-batches N` stops
+after N batches, to progress step by step on a slow connection. Standard `RCLONE_*`
 environment variables apply (e.g. `RCLONE_TRANSFERS=8`).
 
 A stub looks like this:

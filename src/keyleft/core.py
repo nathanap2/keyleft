@@ -187,7 +187,7 @@ def _staging(staging_root: Path):
 # ---------------------------------------------------------------- operations
 
 def stash(files: list[Path], remote_base: str, staging_root: Path, batch_bytes: int,
-          report: Report) -> None:
+          max_batches: int | None, report: Report) -> None:
     """Upload files encrypted, write their stubs, delete them."""
     sizes = _RemoteSizes()
     todo: list[tuple[Path, str, int, Stub | None]] = []
@@ -204,6 +204,9 @@ def stash(files: list[Path], remote_base: str, staging_root: Path, batch_bytes: 
             todo.append((path, digest, size, old))
 
     batches = list(_batches(todo, lambda t: t[2], batch_bytes))
+    if max_batches is not None and len(batches) > max_batches:
+        report(f"{len(batches)} batches to do, stopping after {max_batches}")
+        batches = batches[:max_batches]
     for n, batch in enumerate(batches, 1):
         report(f"batch {n}/{len(batches)}: encrypting {len(batch)} files")
         with _staging(staging_root) as tmp:
@@ -232,7 +235,8 @@ def stash(files: list[Path], remote_base: str, staging_root: Path, batch_bytes: 
             report(f"{path}: {'changed since last stash, re-uploaded' if old else 'stashed'}")
 
 
-def fetch(stub_paths: list[Path], staging_root: Path, batch_bytes: int, report: Report) -> None:
+def fetch(stub_paths: list[Path], staging_root: Path, batch_bytes: int,
+          max_batches: int | None, report: Report) -> None:
     """Download and decrypt the files behind stubs, next to them. Stubs are kept."""
     todo: list[tuple[Path, Stub]] = []
     for stub_path in stub_paths:
@@ -246,6 +250,9 @@ def fetch(stub_paths: list[Path], staging_root: Path, batch_bytes: int, report: 
             todo.append((stub_path, stub))
 
     batches = list(_batches(todo, lambda t: t[1].encrypted_size, batch_bytes))
+    if max_batches is not None and len(batches) > max_batches:
+        report(f"{len(batches)} batches to do, stopping after {max_batches}")
+        batches = batches[:max_batches]
     for n, batch in enumerate(batches, 1):
         report(f"batch {n}/{len(batches)}: downloading {len(batch)} files")
         with _staging(staging_root) as tmp:

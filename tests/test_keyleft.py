@@ -54,7 +54,12 @@ def test_stash_reorganize_fetch_round_trip(tmp_path, env, keyleft):
         (lib / rel).parent.mkdir(parents=True, exist_ok=True)
         (lib / rel).write_bytes(data)
 
-    keyleft("stash", lib, "--batch-mb", 0.1)  # small batches: several rclone calls
+    # Small batches: several rclone calls. Stop after the first one, then resume.
+    keyleft("stash", lib, "--batch-mb", 0.1, "--max-batches", 1)
+    partial = tree(lib)
+    assert 0 < sum(rel.endswith(".keyleft") for rel in partial) < len(originals)
+    assert len(partial) == len(originals)  # each file is either still there or a stub
+    keyleft("stash", lib, "--batch-mb", 0.1)
 
     # Locally only stubs remain, one per original, in the same places.
     assert sorted(tree(lib)) == sorted(rel + ".keyleft" for rel in originals)

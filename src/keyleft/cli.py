@@ -22,6 +22,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="max size of a batch moved in one rclone call (default: 512)")
     common.add_argument("--staging-dir", type=Path, default=_default_staging(),
                         help="where batches are prepared (default: ~/.cache/keyleft)")
+    common.add_argument("--max-batches", type=int, default=None,
+                        help="stop after this many batches (run again to continue)")
     sub = parser.add_subparsers(dest="command", required=True)
     p_stash = sub.add_parser("stash", parents=[common],
                              help="encrypt and upload files, replace each by a .keyleft stub")
@@ -37,9 +39,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "stash":
             if not args.remote:
                 parser.error("no remote given: use --remote or set KEYLEFT_REMOTE")
-            stash(files_to_stash(args.paths), args.remote, args.staging_dir, batch_bytes, report)
+            stash(files_to_stash(args.paths), args.remote, args.staging_dir, batch_bytes, args.max_batches, report)
         else:
-            fetch(stubs_to_fetch(args.paths), args.staging_dir, batch_bytes, report)
+            fetch(stubs_to_fetch(args.paths), args.staging_dir, batch_bytes, args.max_batches, report)
     except KeyleftError as e:
         print(f"keyleft: error: {e}", file=sys.stderr)
         return 1
