@@ -3,6 +3,10 @@
 A stub `<name>.keyleft` holds everything needed to get `<name>` back: where its
 encrypted copy is stored, the random key that decrypts it, and the hash of the
 original. Each file gets its own key, so a stub is self-sufficient.
+
+Files are processed in batches: a batch is encrypted into a staging directory and
+moved with a single rclone call, because each rclone call costs seconds of
+connection setup on cloud remotes.
 """
 
 import hashlib
@@ -11,14 +15,19 @@ import os
 import secrets
 import shlex
 import subprocess
+import tempfile
 import tomllib
 import uuid
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable, Iterator
 
 SUFFIX = ".keyleft"
-TMP_SUFFIXES = (".keyleft-tmp", ".keyleft-dl")
+TMP_SUFFIX = ".keyleft-tmp"
 STUB_VERSION = 1
+
+Report = Callable[[str], None]
 
 
 class KeyleftError(Exception):
@@ -36,10 +45,13 @@ class Stub:
 
 # ---------------------------------------------------------------- external tools
 
-def _run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
-    proc = subprocess.run(cmd, capture_output=True, text=True, **kwargs)
+def _run(cmd: list[str], *, stream: bool = False, **kwargs) -> subprocess.CompletedProcess:
+    """Run a command, raising on failure. With stream=True its stderr (progress) goes to ours."""
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True,
+                          stderr=None if stream else subprocess.PIPE, **kwargs)
     if proc.returncode != 0:
-        raise KeyleftError(f"{cmd[0]} failed ({proc.returncode}): {proc.stderr.strip()}")
+        detail = "" if stream else f": {proc.stderr.strip()}"
+        raise KeyleftError(f"{cmd[0]} {cmd[1]} failed ({proc.returncode}){detail}")
     return proc
 
 
@@ -63,9 +75,41 @@ def _decrypt(src: Path, dst: Path, key: str) -> None:
     _gpg(["--decrypt", "--output", str(dst), str(src)], key)
 
 
-def _remote_size(remote: str) -> int:
-    info = json.loads(_run(["rclone", "lsjson", "--stat", remote]).stdout)
-    return info["Size"]
+def _split_remote(remote: str) -> tuple[str, str]:
+    """'gdrive:a/b/x.gpg' -> ('gdrive:a/b', 'x.gpg')."""
+    cut = max(remote.rfind("/"), remote.rfind(":"))
+    return remote[: cut + 1].rstrip("/") or remote[: cut + 1], remote[cut + 1:]
+
+
+def _join_remote(base: str, name: str) -> str:
+    base = base.rstrip("/")
+    return f"{base}{name}" if base.endswith(":") else f"{base}/{name}"
+
+
+def _rclone_transfer(src_dir: str, dst_dir: str, names: list[str], staging: Path) -> None:
+    """Copy the named files from src_dir to dst_dir in one rclone call."""
+    listing = staging / ".files"
+    listing.write_text("".join(n + "\n" for n in names))
+    try:
+        _run(["rclone", "copy", src_dir, dst_dir, "--files-from-raw", str(listing),
+              "--no-traverse", "--stats", "30s", "--stats-one-line",
+              "--stats-log-level", "NOTICE"], stream=True)
+    finally:
+        listing.unlink()
+
+
+class _RemoteSizes:
+    """Sizes of objects on the remote, listing each remote directory once."""
+
+    def __init__(self):
+        self._dirs: dict[str, dict[str, int]] = {}
+
+    def get(self, remote: str, refresh: bool = False) -> int | None:
+        d, name = _split_remote(remote)
+        if refresh or d not in self._dirs:
+            entries = json.loads(_run(["rclone", "lsjson", "--files-only", d]).stdout)
+            self._dirs[d] = {e["Name"]: e["Size"] for e in entries}
+        return self._dirs[d].get(name)
 
 
 # ---------------------------------------------------------------- stubs
@@ -88,7 +132,7 @@ def write_stub(path: Path, stub: Stub) -> None:
         f"size = {stub.size}\n"
         f"encrypted_size = {stub.encrypted_size}\n"
     )
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f".{path.name}{TMP_SUFFIX}")
     with open(tmp, "w", encoding="utf-8") as f:
         f.write(text)
         f.flush()
@@ -103,7 +147,15 @@ def read_stub(path: Path) -> Stub:
     return Stub(data["remote"], data["key"], data["sha256"], data["size"], data["encrypted_size"])
 
 
-# ---------------------------------------------------------------- operations
+def _stub_path(path: Path) -> Path:
+    return path.with_name(path.name + SUFFIX)
+
+
+def _target_path(stub_path: Path) -> Path:
+    return stub_path.with_name(stub_path.name[: -len(SUFFIX)])
+
+
+# ---------------------------------------------------------------- helpers
 
 def _hash(path: Path) -> tuple[str, int]:
     h = hashlib.sha256()
@@ -115,64 +167,107 @@ def _hash(path: Path) -> tuple[str, int]:
     return h.hexdigest(), size
 
 
-def _join_remote(base: str, name: str) -> str:
-    base = base.rstrip("/")
-    return f"{base}{name}" if base.endswith(":") else f"{base}/{name}"
+def _batches(items: list, size_of: Callable, max_bytes: int) -> Iterator[list]:
+    batch, total = [], 0
+    for item in items:
+        if batch and total + size_of(item) > max_bytes:
+            yield batch
+            batch, total = [], 0
+        batch.append(item)
+        total += size_of(item)
+    if batch:
+        yield batch
 
 
-def stash_file(path: Path, remote_base: str) -> str:
-    """Upload `path` encrypted, write its stub, delete it. Returns what was done."""
-    stub_path = path.with_name(path.name + SUFFIX)
-    digest, size = _hash(path)
-    old = read_stub(stub_path) if stub_path.exists() else None
-
-    if old and old.sha256 == digest and old.size == size:
-        if _remote_size(old.remote) != old.encrypted_size:
-            raise KeyleftError(f"{path}: remote copy {old.remote} does not match its stub")
-        path.unlink()
-        return "already stored, local copy removed"
-
-    key = secrets.token_urlsafe(32)
-    remote = _join_remote(remote_base, uuid.uuid4().hex + ".gpg")
-    tmp = path.with_name(f".{path.name}{TMP_SUFFIXES[0]}")
-    try:
-        _encrypt(path, tmp, key)
-        encrypted_size = tmp.stat().st_size
-        _run(["rclone", "copyto", str(tmp), remote])
-    finally:
-        tmp.unlink(missing_ok=True)
-    if _remote_size(remote) != encrypted_size:
-        raise KeyleftError(f"{path}: uploaded size mismatch for {remote}")
-
-    write_stub(stub_path, Stub(remote, key, digest, size, encrypted_size))
-    path.unlink()
-    if old:
-        _run(["rclone", "deletefile", old.remote])
-        return "changed since last stash, re-uploaded"
-    return "stashed"
+def _staging(staging_root: Path):
+    staging_root.mkdir(parents=True, exist_ok=True)
+    return tempfile.TemporaryDirectory(dir=staging_root, prefix="batch-")
 
 
-def fetch_stub(stub_path: Path) -> str:
-    """Download and decrypt the file a stub points to, next to the stub. The stub is kept."""
-    stub = read_stub(stub_path)
-    target = stub_path.with_name(stub_path.name[: -len(SUFFIX)])
-    if target.exists():
-        if _hash(target) == (stub.sha256, stub.size):
-            return "already present"
-        raise KeyleftError(f"{target} exists and differs from the stashed version; not overwriting")
+# ---------------------------------------------------------------- operations
 
-    enc = target.with_name(f".{target.name}{TMP_SUFFIXES[1]}")
-    plain = target.with_name(f".{target.name}{TMP_SUFFIXES[0]}")
-    try:
-        _run(["rclone", "copyto", stub.remote, str(enc)])
-        _decrypt(enc, plain, stub.key)
-        if _hash(plain) != (stub.sha256, stub.size):
-            raise KeyleftError(f"{stub_path}: decrypted content does not match the stub's hash")
-        os.replace(plain, target)
-    finally:
-        enc.unlink(missing_ok=True)
-        plain.unlink(missing_ok=True)
-    return "fetched"
+def stash(files: list[Path], remote_base: str, staging_root: Path, batch_bytes: int,
+          report: Report) -> None:
+    """Upload files encrypted, write their stubs, delete them."""
+    sizes = _RemoteSizes()
+    todo: list[tuple[Path, str, int, Stub | None]] = []
+    for path in files:
+        digest, size = _hash(path)
+        stub_path = _stub_path(path)
+        old = read_stub(stub_path) if stub_path.exists() else None
+        if old and (old.sha256, old.size) == (digest, size):
+            if sizes.get(old.remote) != old.encrypted_size:
+                raise KeyleftError(f"{path}: remote copy {old.remote} does not match its stub")
+            path.unlink()
+            report(f"{path}: already stored, local copy removed")
+        else:
+            todo.append((path, digest, size, old))
+
+    batches = list(_batches(todo, lambda t: t[2], batch_bytes))
+    for n, batch in enumerate(batches, 1):
+        report(f"batch {n}/{len(batches)}: encrypting {len(batch)} files")
+        with _staging(staging_root) as tmp:
+            staging = Path(tmp)
+            prepared = []
+            for path, digest, size, old in batch:
+                key = secrets.token_urlsafe(32)
+                name = uuid.uuid4().hex + ".gpg"
+                _encrypt(path, staging / name, key)
+                stub = Stub(_join_remote(remote_base, name), key, digest, size,
+                            (staging / name).stat().st_size)
+                prepared.append((path, stub, old))
+
+            report(f"batch {n}/{len(batches)}: uploading")
+            _rclone_transfer(str(staging), remote_base, [_split_remote(s.remote)[1] for _, s, _ in prepared],
+                             staging)
+            for i, (path, stub, _) in enumerate(prepared):
+                if sizes.get(stub.remote, refresh=i == 0) != stub.encrypted_size:
+                    raise KeyleftError(f"{path}: upload of {stub.remote} could not be verified")
+
+        for path, stub, old in prepared:
+            write_stub(_stub_path(path), stub)
+            path.unlink()
+            if old:
+                _run(["rclone", "deletefile", old.remote])
+            report(f"{path}: {'changed since last stash, re-uploaded' if old else 'stashed'}")
+
+
+def fetch(stub_paths: list[Path], staging_root: Path, batch_bytes: int, report: Report) -> None:
+    """Download and decrypt the files behind stubs, next to them. Stubs are kept."""
+    todo: list[tuple[Path, Stub]] = []
+    for stub_path in stub_paths:
+        stub = read_stub(stub_path)
+        target = _target_path(stub_path)
+        if target.exists():
+            if _hash(target) != (stub.sha256, stub.size):
+                raise KeyleftError(f"{target} exists and differs from the stashed version; not overwriting")
+            report(f"{target}: already present")
+        else:
+            todo.append((stub_path, stub))
+
+    batches = list(_batches(todo, lambda t: t[1].encrypted_size, batch_bytes))
+    for n, batch in enumerate(batches, 1):
+        report(f"batch {n}/{len(batches)}: downloading {len(batch)} files")
+        with _staging(staging_root) as tmp:
+            staging = Path(tmp)
+            by_dir = defaultdict(list)
+            for _, stub in batch:
+                d, name = _split_remote(stub.remote)
+                by_dir[d].append(name)
+            for d, names in by_dir.items():
+                _rclone_transfer(d, str(staging), names, staging)
+
+            for stub_path, stub in batch:
+                target = _target_path(stub_path)
+                plain = target.with_name(f".{target.name}{TMP_SUFFIX}")
+                try:
+                    _decrypt(staging / _split_remote(stub.remote)[1], plain, stub.key)
+                    if _hash(plain) != (stub.sha256, stub.size):
+                        raise KeyleftError(f"{stub_path}: decrypted content does not match the stub's hash")
+                    os.replace(plain, target)
+                finally:
+                    plain.unlink(missing_ok=True)
+                report(f"{target}: fetched")
 
 
 # ---------------------------------------------------------------- tree walking
@@ -192,7 +287,7 @@ def _walk(paths: list[Path]):
 def files_to_stash(paths: list[Path]) -> list[Path]:
     out = []
     for p, explicit in _walk(paths):
-        if p.name.endswith(SUFFIX) or p.name.endswith(TMP_SUFFIXES):
+        if p.name.endswith((SUFFIX, TMP_SUFFIX)):
             if explicit:
                 raise KeyleftError(f"{p}: is a keyleft file, not something to stash")
             continue

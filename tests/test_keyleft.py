@@ -15,7 +15,7 @@ def env(tmp_path):
     gnupg = tmp_path / "gnupg"
     gnupg.mkdir(mode=0o700)
     return {**os.environ, "GNUPGHOME": str(gnupg), "RCLONE_CONFIG": str(tmp_path / "rclone.conf"),
-            "KEYLEFT_REMOTE": str(tmp_path / "remote")}
+            "KEYLEFT_REMOTE": str(tmp_path / "remote"), "XDG_CACHE_HOME": str(tmp_path / "cache")}
 
 
 @pytest.fixture
@@ -24,6 +24,9 @@ def keyleft(env):
         proc = subprocess.run([sys.executable, "-m", "keyleft", *map(str, args)],
                               env=env, capture_output=True, text=True)
         assert (proc.returncode == 0) == ok, proc.stdout + proc.stderr
+        # Whatever happened, no encrypted or plain copy is left behind in the staging area.
+        staging = Path(env["XDG_CACHE_HOME"]) / "keyleft"
+        assert not [p for p in staging.rglob("*") if p.is_file()]
         return proc
     return run
 
@@ -49,7 +52,7 @@ def test_stash_reorganize_fetch_round_trip(tmp_path, env, keyleft):
         (lib / rel).parent.mkdir(parents=True, exist_ok=True)
         (lib / rel).write_bytes(data)
 
-    keyleft("stash", lib)
+    keyleft("stash", lib, "--batch-mb", 0.1)  # small batches: several rclone calls
 
     # Locally only stubs remain, one per original, in the same places.
     assert sorted(tree(lib)) == sorted(rel + ".keyleft" for rel in originals)
@@ -58,14 +61,14 @@ def test_stash_reorganize_fetch_round_trip(tmp_path, env, keyleft):
     assert len(objects) == len(originals)
     for obj in objects:
         blob = obj.read_bytes()
-        assert not any(Path(rel).stem in str(obj) for rel in originals)
+        assert not any(Path(rel).stem in obj.name for rel in originals)
         assert not any(len(d) >= 64 and d[:64] in blob for d in originals.values())
 
     # Stubs can be moved and renamed like ordinary files.
     (lib / "rangés").mkdir()
     (lib / "sciences/Feynman.pdf.keyleft").rename(lib / "rangés/Lectures.pdf.keyleft")
 
-    keyleft("fetch", lib)
+    keyleft("fetch", lib, "--batch-mb", 0.1)
 
     restored = {rel: data for rel, data in tree(lib).items() if not rel.endswith(".keyleft")}
     expected = dict(originals)
