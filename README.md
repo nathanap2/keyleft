@@ -12,6 +12,22 @@ Keep your folder tree, lose the bulk. `keyleft` replaces each file with a tiny
 - **No lock-in**: every stub contains the plain `rclone` + `gpg` command that restores
   it without keyleft.
 
+## Why
+
+You have cheap cloud storage, but you don't want to hand it your files in clear. The
+existing tools all solve a slightly different problem:
+
+| Tool | What it does | Why it's not this |
+|---|---|---|
+| [rclone crypt](https://rclone.org/crypt/), [Cryptomator](https://cryptomator.org/), gocryptfs | An encrypted mirror of a folder, unlocked by one master key | Your files now live *over there*, behind a mount or a sync. Locally you keep a config file with a master key, not your folder. |
+| [restic](https://restic.net/), [Kopia](https://kopia.io/), Borg | Encrypted, deduplicated backups | Built for snapshots and restores, not for browsing and reorganising what you stored. |
+| [git-annex](https://git-annex.branchable.com/) | Replaces files with symlinks, content stored elsewhere (optionally encrypted) | Closest in spirit, but requires a git repository, one key for the whole repository, and a lot of machinery. |
+
+keyleft's idea is simpler: **a file becomes a key**. Locally you keep your tree exactly as
+it was, except that each file is replaced by a few hundred bytes holding the location of its
+encrypted copy and the key that opens it. You keep organising your library by moving stubs
+around; the bulk lives in the cloud, unreadable to whoever hosts it.
+
 ## Requirements
 
 - Python ≥ 3.11
@@ -21,7 +37,7 @@ Keep your folder tree, lose the bulk. `keyleft` replaces each file with a tiny
 ## Install
 
 ```bash
-uv tool install git+https://github.com/<you>/keyleft   # or: pipx install ...
+uv tool install git+https://github.com/nathanap2/keyleft   # or: pipx install git+https://...
 ```
 
 ## Usage
@@ -34,6 +50,11 @@ keyleft fetch ~/books/physics    # stubs → original files again (stubs are kep
 keyleft stash ~/books            # unchanged fetched files: local copy dropped, no re-upload
                                  # modified ones: re-uploaded, old remote object deleted
 ```
+
+Files are encrypted into a staging directory (`~/.cache/keyleft`, `--staging-dir`) and
+transferred in batches (`--batch-mb`, default 512) with a single rclone call each, because
+every rclone call costs seconds of connection setup on cloud remotes. Standard `RCLONE_*`
+environment variables apply (e.g. `RCLONE_TRANSFERS=8`).
 
 A stub looks like this:
 
@@ -56,7 +77,9 @@ encrypted_size = 1031207
   on the remote, and its stub written to disk.
 - `fetch` checks the SHA-256 of the decrypted content before putting the file in place,
   and never overwrites a local file that differs from the stashed version.
-- Commands stop at the first error; re-running them resumes where they stopped.
+- Commands stop at the first error; re-running them resumes where they stopped. An
+  interrupted batch may leave already-uploaded objects without stubs (orphans on the
+  remote), never a deleted file without its stub.
 
 ## Caveats
 
