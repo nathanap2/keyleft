@@ -14,8 +14,10 @@ import pytest
 def env(tmp_path):
     gnupg = tmp_path / "gnupg"
     gnupg.mkdir(mode=0o700)
-    return {**os.environ, "GNUPGHOME": str(gnupg), "RCLONE_CONFIG": str(tmp_path / "rclone.conf"),
+    yield {**os.environ, "GNUPGHOME": str(gnupg), "RCLONE_CONFIG": str(tmp_path / "rclone.conf"),
             "KEYLEFT_REMOTE": str(tmp_path / "remote"), "XDG_CACHE_HOME": str(tmp_path / "cache")}
+    # gpg starts an agent for each GNUPGHOME; don't leave one running per test.
+    subprocess.run(["gpgconf", "--homedir", str(gnupg), "--kill", "gpg-agent"], check=True)
 
 
 @pytest.fixture
